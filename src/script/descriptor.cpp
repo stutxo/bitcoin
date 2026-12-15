@@ -2244,6 +2244,7 @@ struct KeyParser {
         switch (m_script_ctx) {
             case miniscript::MiniscriptContext::P2WSH: return ParseScriptContext::P2WSH;
             case miniscript::MiniscriptContext::TAPSCRIPT: return ParseScriptContext::P2TR;
+            case miniscript::MiniscriptContext::P2MR_SHRINCS: break; // No descriptor key provider.
         }
         AssertUnreachable();
     }

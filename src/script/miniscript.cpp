@@ -14,6 +14,45 @@
 #include <vector>
 
 namespace miniscript {
+
+std::optional<ShrincsContext::Key> ShrincsContext::FromString(std::span<const char> in)
+{
+    if (!script::Func("shr", in) || in.size() != 2 * shrincs::PUBKEY_SIZE) return {};
+    const auto bytes{ParseHex(std::string_view{in.begin(), in.end()})};
+    return FromPKBytes(bytes.begin(), bytes.end());
+}
+
+std::optional<ShrincsWitnessInfo> EstimateShrincsWitness(const Node<ShrincsContext::Key>& node,
+                                                         std::span<const std::optional<ShrincsSignatureInfo>> slots, size_t depth)
+{
+    if (node.GetMsCtx() != MiniscriptContext::P2MR_SHRINCS || depth > TAPROOT_CONTROL_MAX_NODE_COUNT ||
+        !node.IsValidTopLevel() || !node.CheckDuplicateKey()) return {};
+
+    const bool pk{node.Fragment() == Fragment::WRAP_C && node.Subs()[0].Fragment() == Fragment::PK_K};
+    if (!pk && node.Fragment() != Fragment::MULTI_A) return {};
+    if (slots.size() != (pk ? 1 : node.Keys().size())) return {};
+
+    size_t arguments{0}, signatures{0}, stateful{0};
+    int64_t weight{0};
+    for (const auto& slot : slots) {
+        if (!slot) {
+            arguments += GetSizeOfCompactSize(0);
+            continue;
+        }
+        ++signatures;
+        if (slot->indicator == SHRINCS_STATELESS_INDICATOR) {
+            weight += VALIDATION_WEIGHT_SHRINCS_STATELESS;
+        } else {
+            ++stateful;
+            weight += VALIDATION_WEIGHT_SHRINCS_STATEFUL;
+        }
+        const size_t size{shrincs::SignatureSize(slot->indicator) + slot->has_sighash};
+        arguments += GetSizeOfCompactSize(size) + size;
+    }
+    if (signatures != (pk ? 1 : node.K())) return {};
+    return ShrincsWitnessInfo{internal::P2MRWitnessSize(slots.size(), arguments, node.ScriptSize(), depth), weight, stateful};
+}
+
 namespace internal {
 
 Type SanitizeType(Type e) {
@@ -87,7 +126,7 @@ Type ComputeType(Fragment fragment, Type x, Type y, Type z, const std::vector<Ty
     // "X has all properties listed in a").
     switch (fragment) {
         case Fragment::PK_K: return "Konudemsxk"_mst;
-        case Fragment::PK_H: return "Knudemsxk"_mst;
+        case Fragment::PK_H: return "Knudemsxk"_mst.If(ms_ctx != MiniscriptContext::P2MR_SHRINCS);
         case Fragment::OLDER: return
             "g"_mst.If(k & CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG) |
             "h"_mst.If(!(k & CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG)) |
@@ -266,7 +305,7 @@ size_t ComputeScriptLen(Fragment fragment, Type sub0typ, size_t subsize, uint32_
     switch (fragment) {
         case Fragment::JUST_1:
         case Fragment::JUST_0: return 1;
-        case Fragment::PK_K: return IsTapscript(ms_ctx) ? 33 : 34;
+        case Fragment::PK_K: return 1 + Encoding(ms_ctx).pubkey_size;
         case Fragment::PK_H: return 3 + 21;
         case Fragment::OLDER:
         case Fragment::AFTER: return 1 + BuildScript(k).size();
@@ -275,7 +314,7 @@ size_t ComputeScriptLen(Fragment fragment, Type sub0typ, size_t subsize, uint32_
         case Fragment::HASH160:
         case Fragment::RIPEMD160: return 4 + 2 + 21;
         case Fragment::MULTI: return 1 + BuildScript(n_keys).size() + BuildScript(k).size() + 34 * n_keys;
-        case Fragment::MULTI_A: return (1 + 32 + 1) * n_keys + BuildScript(k).size() + 1;
+        case Fragment::MULTI_A: return (1 + Encoding(ms_ctx).pubkey_size + 1) * n_keys + BuildScript(k).size() + 1;
         case Fragment::AND_V: return subsize;
         case Fragment::WRAP_V: return subsize + (sub0typ << "x"_mst);
         case Fragment::WRAP_S:
@@ -365,8 +404,9 @@ InputStack operator|(InputStack a, InputStack b) {
     }
 }
 
-std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script)
+std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script, MiniscriptContext ms_ctx)
 {
+    const auto encoding{Encoding(ms_ctx)};
     std::vector<Opcode> out;
     CScript::const_iterator it = script.begin(), itend = script.end();
     while (it != itend) {
@@ -377,9 +417,9 @@ std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script)
         } else if (opcode >= OP_1 && opcode <= OP_16) {
             // Deal with OP_n (GetOp does not turn them into pushes).
             push_data.assign(1, CScript::DecodeOP_N(opcode));
-        } else if (opcode == OP_CHECKSIGVERIFY) {
-            // Decompose OP_CHECKSIGVERIFY into OP_CHECKSIG OP_VERIFY
-            out.emplace_back(OP_CHECKSIG, std::vector<unsigned char>());
+        } else if (opcode == encoding.verify) {
+            // Split the context's combined signature check and VERIFY.
+            out.emplace_back(encoding.check, std::vector<unsigned char>());
             opcode = OP_VERIFY;
         } else if (opcode == OP_CHECKMULTISIGVERIFY) {
             // Decompose OP_CHECKMULTISIGVERIFY into OP_CHECKMULTISIG OP_VERIFY
@@ -395,7 +435,7 @@ std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script)
             opcode = OP_VERIFY;
         } else if (IsPushdataOp(opcode)) {
             if (!CheckMinimalPush(push_data, opcode)) return {};
-        } else if (it != itend && (opcode == OP_CHECKSIG || opcode == OP_CHECKMULTISIG || opcode == OP_EQUAL || opcode == OP_NUMEQUAL) && (*it == OP_VERIFY)) {
+        } else if (it != itend && (opcode == encoding.check || opcode == OP_CHECKMULTISIG || opcode == OP_EQUAL || opcode == OP_NUMEQUAL) && (*it == OP_VERIFY)) {
             // Rule out non minimal VERIFY sequences
             return {};
         }

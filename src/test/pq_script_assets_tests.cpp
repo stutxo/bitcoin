@@ -2,8 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <crypto/shrincs.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
+#include <script/miniscript.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sigcache.h>
@@ -15,6 +17,7 @@
 #include <boost/test/unit_test.hpp>
 #include <univalue.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -118,6 +121,60 @@ BOOST_AUTO_TEST_CASE(pq_script_assets)
             }
         }
     }
+}
+
+// Compare the public compiler and cost model with the signed spends verified above.
+BOOST_AUTO_TEST_CASE(shrincs_miniscript)
+{
+    const miniscript::ShrincsContext ctx{};
+    const UniValue tests{read_json(json_tests::pq_script_assets)};
+    size_t singles{0}, multis{0}, verifies{0};
+    for (const UniValue& test : tests.getValues()) {
+        if (!test.exists("success")) continue;
+        const auto flags{ParseScriptFlags(test["flags"].get_str())};
+        if (!(flags & SCRIPT_VERIFY_P2MR) || !(flags & SCRIPT_VERIFY_CHECKSHRINCS)) continue;
+        const auto& name{test["comment"].get_str()};
+        const bool verify{name.starts_with("checkshrincs/verify:")};
+        const bool multi{name.starts_with("checkshrincs/add2:")};
+        if (!verify && !multi && !name.starts_with("p2mr/shrincs:") && !name.starts_with("checkshrincs/single:")) continue;
+
+        std::vector<std::vector<unsigned char>> stack;
+        for (const auto& item : test["success"]["witness"].getValues()) stack.push_back(ParseHex(item.get_str()));
+        BOOST_REQUIRE_EQUAL(stack.size(), multi ? 4U : 3U);
+        const auto& bytes{stack[stack.size() - 2]};
+        const auto& control{stack.back()};
+        BOOST_REQUIRE(!control.empty() && control.front() == 0xc1);
+        const size_t depth{(control.size() - P2MR_CONTROL_BASE_SIZE) / TAPROOT_CONTROL_NODE_SIZE};
+        const CScript script{bytes.begin(), bytes.end()};
+        const auto node{miniscript::FromScript(script, ctx)};
+        BOOST_REQUIRE(node && node->IsSane());
+        const auto parsed{miniscript::FromString(node->ToString(ctx).value(), ctx)};
+        BOOST_REQUIRE(parsed && parsed->ToScript(ctx) == script);
+        const auto actual{GetSerializeSize(CScriptWitness{stack})};
+        BOOST_CHECK(actual <= parsed->GetMaxP2MRWitnessSize(depth).value());
+        if (verify) {
+            ++verifies;
+            continue; // Combined VERIFY followed by OP_1 is a compound expression.
+        }
+        std::vector<std::optional<miniscript::ShrincsSignatureInfo>> slots;
+        for (size_t i = stack.size() - 2; i > 0; --i) {
+            const auto& sig{stack[i - 1]}; // Key order is the reverse of argument order.
+            BOOST_REQUIRE(!sig.empty());
+            const bool has_sighash{sig.size() == shrincs::SignatureSize(sig.front()) + 1};
+            slots.emplace_back(miniscript::ShrincsSignatureInfo{sig.front(), has_sighash});
+        }
+        const auto estimate{miniscript::EstimateShrincsWitness(*parsed, slots, depth)};
+        BOOST_REQUIRE(estimate);
+        BOOST_CHECK_EQUAL(estimate->witness_bytes, actual);
+        if (multi) {
+            ++multis;
+        } else {
+            ++singles;
+        }
+    }
+    BOOST_CHECK_GE(singles, 8U);
+    BOOST_CHECK_GE(multis, 1U);
+    BOOST_CHECK_GE(verifies, 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

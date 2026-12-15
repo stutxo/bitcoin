@@ -7,6 +7,7 @@
 
 #include <consensus/consensus.h>
 #include <crypto/hex_base.h>
+#include <crypto/shrincs.h>
 #include <policy/policy.h>
 #include <script/interpreter.h>
 #include <script/parsing.h>
@@ -18,6 +19,8 @@
 #include <util/vector.h>
 
 #include <algorithm>
+#include <array>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -53,8 +56,8 @@ namespace miniscript {
  *   - When satisfied, pushes nothing.
  *   - Cannot be dissatisfied.
  *   - This can be obtained by adding an OP_VERIFY to a B, modifying the last opcode
- *     of a B to its -VERIFY version (only for OP_CHECKSIG, OP_CHECKSIGVERIFY,
- *     OP_NUMEQUAL and OP_EQUAL), or by combining a V fragment under some conditions.
+ *     of a B to its -VERIFY version (signature checks, OP_NUMEQUAL and OP_EQUAL),
+ *     or by combining a V fragment under some conditions.
  *   - For example vc:pk_k(key) = <key> OP_CHECKSIGVERIFY
  * - "K" Key:
  *   - Takes its inputs from the top of the stack.
@@ -223,7 +226,7 @@ enum class Fragment {
     HASH160,   //!< OP_SIZE 32 OP_EQUALVERIFY OP_HASH160 [hash] OP_EQUAL
     WRAP_A,    //!< OP_TOALTSTACK [X] OP_FROMALTSTACK
     WRAP_S,    //!< OP_SWAP [X]
-    WRAP_C,    //!< [X] OP_CHECKSIG
+    WRAP_C,    //!< [X] OP_CHECKSIG (OP_CHECKSHRINCS in the SHRINCS context)
     WRAP_D,    //!< OP_DUP OP_IF [X] OP_ENDIF
     WRAP_V,    //!< [X] OP_VERIFY (or -VERIFY version of last opcode in X)
     WRAP_J,    //!< OP_SIZE OP_0NOTEQUAL OP_IF [X] OP_ENDIF
@@ -237,7 +240,7 @@ enum class Fragment {
     ANDOR,     //!< [X] OP_NOTIF [Z] OP_ELSE [Y] OP_ENDIF
     THRESH,    //!< [X1] ([Xn] OP_ADD)* [k] OP_EQUAL
     MULTI,     //!< [k] [key_n]* [n] OP_CHECKMULTISIG (only available within P2WSH context)
-    MULTI_A,   //!< [key_0] OP_CHECKSIG ([key_n] OP_CHECKSIGADD)* [k] OP_NUMEQUAL (only within Tapscript ctx)
+    MULTI_A,   //!< [key_0] OP_CHECKSIG ([key_n] OP_CHECKSIGADD)* [k] OP_NUMEQUAL (or the SHRINCS equivalents)
     // AND_N(X,Y) is represented as ANDOR(X,Y,0)
     // WRAP_T(X) is represented as AND_V(X,1)
     // WRAP_L(X) is represented as OR_I(0,X)
@@ -253,22 +256,76 @@ enum class Availability {
 enum class MiniscriptContext {
     P2WSH,
     TAPSCRIPT,
+    P2MR_SHRINCS, //!< Experimental, SHRINCS-only leaves. No descriptor or wallet support.
 };
 
-/** Whether the context Tapscript, ensuring the only other possibility is P2WSH. */
+/** Whether Tapscript's stack, timelock and opcode-count rules apply. */
 constexpr bool IsTapscript(MiniscriptContext ms_ctx)
 {
     switch (ms_ctx) {
         case MiniscriptContext::P2WSH: return false;
+        case MiniscriptContext::P2MR_SHRINCS:
         case MiniscriptContext::TAPSCRIPT: return true;
     }
     AssertUnreachable();
 }
 
+/** Public-only converter for the experimental shr(<96 hex digits>) key expression.
+ * Both signing modes give the same vote. No mutable signer state belongs in a key. */
+struct ShrincsContext {
+    struct Key {
+        std::array<unsigned char, shrincs::PUBKEY_SIZE> bytes{};
+        auto operator<=>(const Key&) const = default;
+    };
+
+    static constexpr MiniscriptContext MsContext() { return MiniscriptContext::P2MR_SHRINCS; }
+    static bool KeyCompare(const Key& a, const Key& b) { return a < b; }
+    static std::optional<Key> FromString(std::span<const char> in);
+    static std::optional<std::string> ToString(const Key& key, bool&) { return "shr(" + HexStr(key.bytes) + ")"; }
+    static std::span<const unsigned char> ToPKBytes(const Key& key) { return key.bytes; }
+
+    template <typename I>
+    static std::optional<Key> FromPKBytes(I first, I last)
+    {
+        Key key;
+        if (last - first != static_cast<ptrdiff_t>(key.bytes.size())) return {};
+        std::copy(first, last, key.bytes.begin());
+        return key;
+    }
+
+    // Hashed keys are outside this context.
+    template <typename I>
+    static std::optional<Key> FromPKHBytes(I, I) { return {}; }
+    static std::vector<unsigned char> ToPKHBytes(const Key&) { AssertUnreachable(); }
+};
+
 namespace internal {
 
-//! The maximum size of a witness item for a Miniscript under Tapscript context. (A BIP340 signature with a sighash type byte.)
+//! The maximum size of a BIP340 signature with a sighash type byte.
 inline constexpr uint32_t MAX_TAPMINISCRIPT_STACK_ELEM_SIZE{65};
+
+/** The same encoding must be used for parsing, compilation and static bounds. */
+struct KeyEncoding {
+    uint32_t pubkey_size;
+    uint32_t max_signature_size; //!< Includes the optional hash type byte, excludes CompactSize.
+    opcodetype check;
+    opcodetype verify;
+    opcodetype add;
+};
+
+constexpr KeyEncoding Encoding(MiniscriptContext ctx)
+{
+    switch (ctx) {
+    case MiniscriptContext::P2WSH:
+        return {33, 72, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_INVALIDOPCODE};
+    case MiniscriptContext::TAPSCRIPT:
+        return {32, MAX_TAPMINISCRIPT_STACK_ELEM_SIZE, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CHECKSIGADD};
+    case MiniscriptContext::P2MR_SHRINCS:
+        static_assert(shrincs::PUBKEY_SIZE == SHRINCS_TAPSCRIPT_PUBKEY_SIZE);
+        return {shrincs::PUBKEY_SIZE, shrincs::SIGNATURE_SIZE_MAX + 1, OP_CHECKSHRINCS, OP_CHECKSHRINCSVERIFY, OP_CHECKSHRINCSADD};
+    }
+    AssertUnreachable();
+}
 
 //! version + nLockTime
 inline constexpr uint32_t TX_OVERHEAD{4 + 4};
@@ -280,9 +337,24 @@ inline constexpr uint32_t P2WSH_TXOUT_BYTES{8 + 1 + 1 + 33};
 inline constexpr uint32_t TX_BODY_LEEWAY_WEIGHT{(TX_OVERHEAD + GetSizeOfCompactSize(1) + TXIN_BYTES_NO_WITNESS + GetSizeOfCompactSize(1) + P2WSH_TXOUT_BYTES) * WITNESS_SCALE_FACTOR + 2};
 //! Maximum possible stack size to spend a Taproot output (excluding the script itself).
 inline constexpr uint32_t MAX_TAPSCRIPT_SAT_SIZE{GetSizeOfCompactSize(MAX_STACK_SIZE) + (GetSizeOfCompactSize(MAX_TAPMINISCRIPT_STACK_ELEM_SIZE) + MAX_TAPMINISCRIPT_STACK_ELEM_SIZE) * MAX_STACK_SIZE + GetSizeOfCompactSize(TAPROOT_CONTROL_MAX_SIZE) + TAPROOT_CONTROL_MAX_SIZE};
+
+/** Serialized P2MR witness without an annex. Argument bytes already include item lengths. */
+inline size_t P2MRWitnessSize(size_t items, size_t argument_bytes, size_t script_size, size_t depth)
+{
+    const size_t control_size{P2MR_CONTROL_BASE_SIZE + depth * TAPROOT_CONTROL_NODE_SIZE};
+    return GetSizeOfCompactSize(items + 2) + argument_bytes +
+           GetSizeOfCompactSize(script_size) + script_size +
+           GetSizeOfCompactSize(control_size) + control_size;
+}
+
 /** The maximum size of a script depending on the context. */
 constexpr uint32_t MaxScriptSize(MiniscriptContext ms_ctx)
 {
+    if (ms_ctx == MiniscriptContext::P2MR_SHRINCS) {
+        // A stack of MAX_STACK_SIZE stateless signatures would exceed this entire
+        // budget. Bound parsing here and check the actual node's witness below.
+        return MAX_STANDARD_TX_WEIGHT - TX_BODY_LEEWAY_WEIGHT;
+    }
     if (IsTapscript(ms_ctx)) {
         // Leaf scripts under Tapscript are not explicitly limited in size. They are only implicitly
         // bounded by the maximum standard size of a spending transaction. Let the maximum script
@@ -543,7 +615,7 @@ class Node
     std::vector<unsigned char> data;
     //! Subexpressions (for WRAP_*/AND_*/OR_*/ANDOR/THRESH)
     std::vector<Node> subs;
-    //! The Script context for this node. Either P2WSH or Tapscript.
+    //! The Script context for this node.
     MiniscriptContext m_script_ctx;
 
 public:
@@ -812,9 +884,18 @@ public:
         // The upward function computes for a node, given its followed-by-OP_VERIFY status
         // and the CScripts of its child nodes, the CScript of the node.
         const bool is_tapscript{IsTapscript(m_script_ctx)};
-        auto upfn = [&ctx, is_tapscript](bool verify, const Node& node, std::span<CScript> subs) -> CScript {
+        const auto encoding{internal::Encoding(m_script_ctx)};
+        const auto key_bytes = [&ctx, encoding](const Key& key) {
+            auto bytes{ctx.ToPKBytes(key)};
+            // Other widths have unknown-key semantics under OP_CHECKSHRINCS.
+            if (encoding.check == OP_CHECKSHRINCS || std::same_as<Key, ShrincsContext::Key>) {
+                CHECK_NONFATAL(bytes.size() == encoding.pubkey_size);
+            }
+            return bytes;
+        };
+        auto upfn = [&ctx, &key_bytes, is_tapscript, encoding](bool verify, const Node& node, std::span<CScript> subs) -> CScript {
             switch (node.fragment) {
-                case Fragment::PK_K: return BuildScript(ctx.ToPKBytes(node.keys[0]));
+                case Fragment::PK_K: return BuildScript(key_bytes(node.keys[0]));
                 case Fragment::PK_H: return BuildScript(OP_DUP, OP_HASH160, ctx.ToPKHBytes(node.keys[0]), OP_EQUALVERIFY);
                 case Fragment::OLDER: return BuildScript(node.k, OP_CHECKSEQUENCEVERIFY);
                 case Fragment::AFTER: return BuildScript(node.k, OP_CHECKLOCKTIMEVERIFY);
@@ -824,7 +905,7 @@ public:
                 case Fragment::HASH160: return BuildScript(OP_SIZE, 32, OP_EQUALVERIFY, OP_HASH160, node.data, verify ? OP_EQUALVERIFY : OP_EQUAL);
                 case Fragment::WRAP_A: return BuildScript(OP_TOALTSTACK, subs[0], OP_FROMALTSTACK);
                 case Fragment::WRAP_S: return BuildScript(OP_SWAP, subs[0]);
-                case Fragment::WRAP_C: return BuildScript(std::move(subs[0]), verify ? OP_CHECKSIGVERIFY : OP_CHECKSIG);
+                case Fragment::WRAP_C: return BuildScript(std::move(subs[0]), verify ? encoding.verify : encoding.check);
                 case Fragment::WRAP_D: return BuildScript(OP_DUP, OP_IF, subs[0], OP_ENDIF);
                 case Fragment::WRAP_V: {
                     if (node.subs[0].GetType() << "x"_mst) {
@@ -854,9 +935,9 @@ public:
                 }
                 case Fragment::MULTI_A: {
                     CHECK_NONFATAL(is_tapscript);
-                    CScript script = BuildScript(ctx.ToPKBytes(*node.keys.begin()), OP_CHECKSIG);
+                    CScript script = BuildScript(key_bytes(*node.keys.begin()), encoding.check);
                     for (auto it = node.keys.begin() + 1; it != node.keys.end(); ++it) {
-                        script = BuildScript(std::move(script), ctx.ToPKBytes(*it), OP_CHECKSIGADD);
+                        script = BuildScript(std::move(script), key_bytes(*it), encoding.add);
                     }
                     return BuildScript(std::move(script), node.k, verify ? OP_NUMEQUALVERIFY : OP_NUMEQUAL);
                 }
@@ -1191,8 +1272,9 @@ private:
     }
 
     internal::WitnessSize CalcWitnessSize() const {
-        const uint32_t sig_size = IsTapscript(m_script_ctx) ? 1 + 65 : 1 + 72;
-        const uint32_t pubkey_size = IsTapscript(m_script_ctx) ? 1 + 32 : 1 + 33;
+        const auto encoding{internal::Encoding(m_script_ctx)};
+        const uint32_t sig_size = GetSizeOfCompactSize(encoding.max_signature_size) + encoding.max_signature_size;
+        const uint32_t pubkey_size = GetSizeOfCompactSize(encoding.pubkey_size) + encoding.pubkey_size;
         switch (fragment) {
             case Fragment::JUST_0: return {{}, 0};
             case Fragment::JUST_1:
@@ -1612,6 +1694,16 @@ public:
         return ws.sat.Value();
     }
 
+    /** Upper bound including the script and P2MR proof, without an annex. For
+     * branches, item count and byte maxima can come from different satisfactions. */
+    std::optional<size_t> GetMaxP2MRWitnessSize(size_t depth) const {
+        if (m_script_ctx != MiniscriptContext::P2MR_SHRINCS || depth > TAPROOT_CONTROL_MAX_NODE_COUNT || !IsValidTopLevel()) return {};
+        const auto items{GetStackSize()};
+        const auto bytes{GetWitnessSize()};
+        if (!items || !bytes) return {};
+        return internal::P2MRWitnessSize(*items, *bytes, ScriptSize(), depth);
+    }
+
     //! Return the expression type.
     Type GetType() const { return typ; }
 
@@ -1692,7 +1784,14 @@ public:
     bool CheckDuplicateKey() const { return has_duplicate_keys && !*has_duplicate_keys; }
 
     //! Whether successful non-malleable satisfactions are guaranteed to be valid.
-    bool ValidSatisfactions() const { return IsValid() && CheckOpsLimit() && CheckStackSize(); }
+    bool ValidSatisfactions() const {
+        if (!IsValid() || !CheckOpsLimit() || !CheckStackSize()) return false;
+        // Reserve the largest proof as for Taproot, but use this leaf's own
+        // argument bound. A fixed allowance for 1000 SHRINCS signatures cannot fit.
+        if (m_script_ctx != MiniscriptContext::P2MR_SHRINCS || !IsValidTopLevel() || IsNotSatisfiable()) return true;
+        const auto bytes{GetMaxP2MRWitnessSize(TAPROOT_CONTROL_MAX_NODE_COUNT)};
+        return bytes && *bytes <= MAX_STANDARD_TX_WEIGHT - internal::TX_BODY_LEEWAY_WEIGHT;
+    }
 
     //! Whether the apparent policy of this node matches its script semantics. Doesn't guarantee it is a safe script on its own.
     bool IsSaneSubexpression() const { return ValidSatisfactions() && IsNonMalleable() && CheckTimeLocksMix() && CheckDuplicateKey(); }
@@ -1704,8 +1803,10 @@ public:
     //! The non-malleable satisfaction is guaranteed to be valid if it exists, and ValidSatisfactions()
     //! is true. If IsSane() holds, this satisfaction is guaranteed to succeed in case the node's
     //! conditions are satisfied (private keys and hash preimages available, locktimes satisfied).
-    template<typename Ctx>
+    //! The eager satisfier may query many alternatives. Never use it with a stateful signer.
+    template<typename Ctx> requires (!std::same_as<Key, ShrincsContext::Key>)
     Availability Satisfy(const Ctx& ctx, std::vector<std::vector<unsigned char>>& stack, bool nonmalleable = true) const {
+        if (m_script_ctx == MiniscriptContext::P2MR_SHRINCS) return Availability::NO;
         auto ret = ProduceInput(ctx);
         if (nonmalleable && (ret.sat.malleable || !ret.sat.has_sig)) return Availability::NO;
         stack = std::move(ret.sat.stack);
@@ -1853,6 +1954,7 @@ template <typename Key, typename Ctx>
 inline std::optional<Node<Key>> Parse(std::span<const char> in, const Ctx& ctx)
 {
     using namespace script;
+    const auto encoding{Encoding(ctx.MsContext())};
 
     // Account for the minimum script size for all parsed fragments so far. It "borrows" 1
     // script byte from all leaf nodes, counting it instead whenever a space for a recursive
@@ -1876,32 +1978,29 @@ inline std::optional<Node<Key>> Parse(std::span<const char> in, const Ctx& ctx)
     // Parses a multi() or multi_a() from its string representation. Returns false on parsing error.
     const auto parse_multi_exp = [&](std::span<const char>& in, const bool is_multi_a) -> bool {
         const auto max_keys{is_multi_a ? MAX_PUBKEYS_PER_MULTI_A : MAX_PUBKEYS_PER_MULTISIG};
-        const auto required_ctx{is_multi_a ? MiniscriptContext::TAPSCRIPT : MiniscriptContext::P2WSH};
-        if (ctx.MsContext() != required_ctx) return false;
+        if (is_multi_a != IsTapscript(ctx.MsContext())) return false;
         // Get threshold
-        int next_comma = FindNextChar(in, ',');
+        const int next_comma = FindNextChar(in, ',');
         if (next_comma < 1) return false;
         const auto k_to_integral{ToIntegral<int64_t>(std::string_view(in.data(), next_comma))};
         if (!k_to_integral.has_value()) return false;
         const int64_t k{k_to_integral.value()};
         in = in.subspan(next_comma + 1);
-        // Get keys. It is compatible for both compressed and x-only keys.
+        // Consume entire key expressions, including nested parentheses in shr(...).
         std::vector<Key> keys;
-        while (next_comma != -1) {
-            next_comma = FindNextChar(in, ',');
-            int key_length = (next_comma == -1) ? FindNextChar(in, ')') : next_comma;
-            if (key_length < 1) return false;
-            std::span<const char> sp{in.begin(), in.begin() + key_length};
+        while (true) {
+            auto sp = Expr(in);
+            if (sp.empty() || keys.size() == max_keys) return false;
             auto key = ctx.FromString(sp);
             if (!key) return false;
             keys.push_back(std::move(*key));
-            in = in.subspan(key_length + 1);
+            if (Const(")", in)) break;
+            if (!Const(",", in)) return false;
         }
-        if (keys.size() < 1 || keys.size() > max_keys) return false;
         if (k < 1 || k > (int64_t)keys.size()) return false;
         if (is_multi_a) {
-            // (push + xonly-key + CHECKSIG[ADD]) * n + k + OP_NUMEQUAL(VERIFY), minus one.
-            script_size += (1 + 32 + 1) * keys.size() + BuildScript(k).size();
+            // (push + key + signature check) * n + k + OP_NUMEQUAL(VERIFY), minus one.
+            script_size += (1 + encoding.pubkey_size + 1) * keys.size() + BuildScript(k).size();
             constructed.emplace_back(internal::NoDupCheck{}, ctx.MsContext(), Fragment::MULTI_A, std::move(keys), k);
         } else {
             script_size += 2 + (keys.size() > 16) + (k > 16) + 34 * keys.size();
@@ -1983,8 +2082,9 @@ inline std::optional<Node<Key>> Parse(std::span<const char> in, const Ctx& ctx)
                 std::optional<Key> key = ParseKey<Key, Ctx>("pk", in, ctx);
                 if (!key) return {};
                 constructed.emplace_back(internal::NoDupCheck{}, ctx.MsContext(), Fragment::WRAP_C, Vector(Node<Key>(internal::NoDupCheck{}, ctx.MsContext(), Fragment::PK_K, Vector(std::move(*key)))));
-                script_size += IsTapscript(ctx.MsContext()) ? 33 : 34;
+                script_size += 1 + encoding.pubkey_size;
             } else if (Const("pkh(", in, /*skip=*/false)) {
+                if (ctx.MsContext() == MiniscriptContext::P2MR_SHRINCS) return {};
                 std::optional<Key> key = ParseKey<Key, Ctx>("pkh", in, ctx);
                 if (!key) return {};
                 constructed.emplace_back(internal::NoDupCheck{}, ctx.MsContext(), Fragment::WRAP_C, Vector(Node<Key>(internal::NoDupCheck{}, ctx.MsContext(), Fragment::PK_H, Vector(std::move(*key)))));
@@ -1993,8 +2093,9 @@ inline std::optional<Node<Key>> Parse(std::span<const char> in, const Ctx& ctx)
                 std::optional<Key> key = ParseKey<Key, Ctx>("pk_k", in, ctx);
                 if (!key) return {};
                 constructed.emplace_back(internal::NoDupCheck{}, ctx.MsContext(), Fragment::PK_K, Vector(std::move(*key)));
-                script_size += IsTapscript(ctx.MsContext()) ? 32 : 33;
+                script_size += encoding.pubkey_size;
             } else if (Const("pk_h(", in, /*skip=*/false)) {
+                if (ctx.MsContext() == MiniscriptContext::P2MR_SHRINCS) return {};
                 std::optional<Key> key = ParseKey<Key, Ctx>("pk_h", in, ctx);
                 if (!key) return {};
                 constructed.emplace_back(internal::NoDupCheck{}, ctx.MsContext(), Fragment::PK_H, Vector(std::move(*key)));
@@ -2213,11 +2314,10 @@ inline std::optional<Node<Key>> Parse(std::span<const char> in, const Ctx& ctx)
  *
  * Construct a vector with one element per opcode in the script, in reverse order.
  * Each element is a pair consisting of the opcode, as well as the data pushed by
- * the opcode (including OP_n), if any. OP_CHECKSIGVERIFY, OP_CHECKMULTISIGVERIFY,
- * OP_NUMEQUALVERIFY and OP_EQUALVERIFY are decomposed into OP_CHECKSIG, OP_CHECKMULTISIG,
- * OP_EQUAL and OP_NUMEQUAL respectively, plus OP_VERIFY.
+ * the opcode (including OP_n), if any. Combined VERIFY opcodes, including the
+ * signature check for this context, are split into the check and OP_VERIFY.
  */
-std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script);
+std::optional<std::vector<Opcode>> DecomposeScript(const CScript& script, MiniscriptContext ms_ctx);
 
 /** Determine whether the passed pair (created by DecomposeScript) is pushing a number. */
 std::optional<int64_t> ParseScriptNumber(const Opcode& in);
@@ -2294,6 +2394,7 @@ enum class DecodeContext {
 template <typename Key, typename Ctx, typename I>
 inline std::optional<Node<Key>> DecodeScript(I& in, I last, const Ctx& ctx)
 {
+    const auto encoding{Encoding(ctx.MsContext())};
     // The two integers are used to hold state for thresh()
     std::vector<std::tuple<DecodeContext, int64_t, int64_t>> to_parse;
     std::vector<Node<Key>> constructed;
@@ -2326,7 +2427,7 @@ inline std::optional<Node<Key>> DecodeScript(I& in, I last, const Ctx& ctx)
                 break;
             }
             // Public keys
-            if (in[0].second.size() == 33 || in[0].second.size() == 32) {
+            if (in[0].second.size() == encoding.pubkey_size) {
                 auto key = ctx.FromPKBytes(in[0].second.begin(), in[0].second.end());
                 if (!key) return {};
                 ++in;
@@ -2407,16 +2508,16 @@ inline std::optional<Node<Key>> DecodeScript(I& in, I last, const Ctx& ctx)
                 // Walk through the expected (pubkey, CHECKSIG[ADD]) pairs.
                 for (int pos = 2;; pos += 2) {
                     if (last - in < pos + 2) return {};
-                    // Make sure it's indeed an x-only pubkey and a CHECKSIG[ADD], then parse the key.
-                    if (in[pos].first != OP_CHECKSIGADD && in[pos].first != OP_CHECKSIG) return {};
-                    if (in[pos + 1].second.size() != 32) return {};
+                    // Both the key width and the opcode must match this context.
+                    if (in[pos].first != encoding.add && in[pos].first != encoding.check) return {};
+                    if (in[pos + 1].second.size() != encoding.pubkey_size) return {};
                     auto key = ctx.FromPKBytes(in[pos + 1].second.begin(), in[pos + 1].second.end());
                     if (!key) return {};
                     keys.push_back(std::move(*key));
                     // Make sure early we don't parse an arbitrary large expression.
                     if (keys.size() > MAX_PUBKEYS_PER_MULTI_A) return {};
-                    // OP_CHECKSIG means it was the last one to parse.
-                    if (in[pos].first == OP_CHECKSIG) break;
+                    // The non-additive check starts the chain.
+                    if (in[pos].first == encoding.check) break;
                 }
                 if (keys.size() < (size_t)*k) return {};
                 in += 2 + keys.size() * 2;
@@ -2428,7 +2529,7 @@ inline std::optional<Node<Key>> DecodeScript(I& in, I last, const Ctx& ctx)
              * than BKV_EXPR, because and_v commutes with these wrappers. For example,
              * c:and_v(X,Y) produces the same script as and_v(X,c:Y). */
             // c: wrapper
-            if (in[0].first == OP_CHECKSIG) {
+            if (in[0].first == encoding.check) {
                 ++in;
                 to_parse.emplace_back(DecodeContext::CHECK, -1, -1);
                 to_parse.emplace_back(DecodeContext::SINGLE_BKV_EXPR, -1, -1);
@@ -2692,7 +2793,7 @@ inline std::optional<Node<typename Ctx::Key>> FromScript(const CScript& script, 
     using namespace internal;
     // A too large Script is necessarily invalid, don't bother parsing it.
     if (script.size() > MaxScriptSize(ctx.MsContext())) return {};
-    auto decomposed = DecomposeScript(script);
+    auto decomposed = DecomposeScript(script, ctx.MsContext());
     if (!decomposed) return {};
     auto it = decomposed->begin();
     auto ret = DecodeScript<typename Ctx::Key>(it, decomposed->end(), ctx);
@@ -2700,6 +2801,23 @@ inline std::optional<Node<typename Ctx::Key>> FromScript(const CScript& script, 
     if (it != decomposed->end()) return {};
     return ret;
 }
+
+/** Public signature metadata. The indicator determines the mode and encoded length. */
+struct ShrincsSignatureInfo {
+    uint8_t indicator;
+    bool has_sighash{false};
+};
+
+struct ShrincsWitnessInfo {
+    size_t witness_bytes;
+    int64_t validation_weight;
+    size_t stateful_signatures;
+};
+
+/** Estimate a pk or multi_a satisfaction without invoking a signer. Slots are in
+ * script key order, with nullopt for each empty signature. No annex. */
+std::optional<ShrincsWitnessInfo> EstimateShrincsWitness(const Node<ShrincsContext::Key>& node,
+                                                         std::span<const std::optional<ShrincsSignatureInfo>> slots, size_t depth);
 
 } // namespace miniscript
 
