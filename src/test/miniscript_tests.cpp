@@ -600,6 +600,13 @@ BOOST_AUTO_TEST_CASE(fixed_tests)
     //  - no pubkey before the CHECKSIG
     constexpr KeyConverter tap_converter{miniscript::MiniscriptContext::TAPSCRIPT};
     constexpr KeyConverter wsh_converter{miniscript::MiniscriptContext::P2WSH};
+    // The typed SHRINCS key and its opcode require their own context.
+    const std::string shrincs_pk{"pk(shr(" + std::string(96, '1') + "))"};
+    const auto shrincs_script{ParseHex("30" + std::string(96, '1') + "d2")};
+    for (const auto& ctx : {tap_converter, wsh_converter}) {
+        BOOST_CHECK(!miniscript::FromString(shrincs_pk, ctx));
+        BOOST_CHECK(!miniscript::FromScript({shrincs_script.begin(), shrincs_script.end()}, ctx));
+    }
     const auto no_pubkey{"ac519c"_hex_u8};
     BOOST_CHECK(miniscript::FromScript({no_pubkey.begin(), no_pubkey.end()}, tap_converter) == std::nullopt);
     const auto incomplete_multi_a{"ba20c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ba519c"_hex_u8};
