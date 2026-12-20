@@ -3,7 +3,11 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test deprecation of wallet RBF RPCs and startup options."""
-from test_framework.messages import MAX_BIP125_RBF_SEQUENCE
+from test_framework.messages import (
+    MAX_BIP125_RBF_SEQUENCE,
+    MAX_SEQUENCE_NONFINAL,
+    SEQUENCE_FINAL,
+)
 from test_framework.util import assert_equal, assert_not_equal, assert_greater_than, assert_raises_rpc_error
 from test_framework.test_framework import BitcoinTestFramework
 
@@ -50,6 +54,14 @@ class WalletDeprecatedRBFTest(BitcoinTestFramework):
             else:
                 assert_equal(wallet_mempool_tx["bip125-replaceable"], "no")
 
+        def manual_input_rpcs():
+            address = wallet.getnewaddress()
+            return (
+                (wallet.send, {"outputs": {address: 1}, "psbt": True}),
+                (wallet.sendall, {"recipients": [address], "psbt": True}),
+                (wallet.walletcreatefundedpsbt, {"outputs": {address: 1}}),
+            )
+
         send_rpcs = [
             lambda replaceable: wallet.send(outputs=[{wallet.getnewaddress(): 1}], options={"replaceable": replaceable})["txid"],
             lambda replaceable: wallet.sendtoaddress(address=wallet.getnewaddress(), amount=1, replaceable=replaceable),
@@ -64,10 +76,22 @@ class WalletDeprecatedRBFTest(BitcoinTestFramework):
         for rpc in send_rpcs:
             assert_raises_rpc_error(-32, DEPRECATED_RPC_MESSAGE, rpc, True)
 
+        final_inputs = [dict(unspent, sequence=SEQUENCE_FINAL)]
+        for rpc, kwargs in manual_input_rpcs():
+            assert_raises_rpc_error(-32, DEPRECATED_RPC_MESSAGE, rpc, inputs=final_inputs, replaceable=False, **kwargs)
+
         # restart the node with deprecated startup options
         self.restart_node(0, extra_args=["-walletrbf=0", "-deprecatedrpc=bip125"])
         node.loadwallet("deprecated_optinrbf")
         wallet = node.get_wallet_rpc("deprecated_optinrbf")
+
+        self.log.info("Check that -walletrbf=0 sets the default sequence for manually selected inputs")
+        for rpc, kwargs in manual_input_rpcs():
+            for locktime, sequence in ((0, SEQUENCE_FINAL), (1, MAX_SEQUENCE_NONFINAL)):
+                psbt = rpc(inputs=[unspent], locktime=locktime, **kwargs)["psbt"]
+                assert_equal(wallet.decodepsbt(psbt)["inputs"][0]["sequence"], sequence)
+            assert_raises_rpc_error(-8, "Sequence number(s) contradict replaceable option", rpc,
+                                    inputs=final_inputs, replaceable=True, **kwargs)
 
         # Test `createrawtransaction` mismatch between sequence number(s) and `replaceable` option
         assert_raises_rpc_error(-8, "Invalid parameter combination: Sequence number(s) contradict replaceable option",

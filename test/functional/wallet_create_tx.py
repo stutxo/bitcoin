@@ -4,6 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 from test_framework.messages import (
+    MAX_BIP125_RBF_SEQUENCE,
+    MAX_SEQUENCE_NONFINAL,
+    SEQUENCE_FINAL,
     tx_from_hex,
 )
 from test_framework.test_framework import BitcoinTestFramework
@@ -32,11 +35,32 @@ class CreateTxWalletTest(BitcoinTestFramework):
         self.generate(self.nodes[0], 200)
         self.nodes[0].setmocktime(0)
 
+        self.test_input_sequences()
         self.test_anti_fee_sniping()
         self.test_tx_size_too_large()
         self.test_create_too_long_mempool_chain()
         self.test_too_long_mempool_chain_avoid_partial_spends()
         self.test_version3()
+
+    def test_input_sequences(self):
+        self.log.info("Check that wallet RPCs preserve explicit input sequences and locktime")
+        node = self.nodes[0]
+        utxo = node.listunspent()[0]
+        address = node.getnewaddress()
+        locktime = node.getblockcount() + 10
+        for inputs, expected in (
+            ([utxo], MAX_BIP125_RBF_SEQUENCE),
+            ([dict(utxo, sequence=MAX_SEQUENCE_NONFINAL)], MAX_SEQUENCE_NONFINAL),
+            ([dict(utxo, sequence=SEQUENCE_FINAL)], SEQUENCE_FINAL),
+        ):
+            for result in (
+                node.send(outputs={address: 1}, inputs=inputs, locktime=locktime, psbt=True),
+                node.sendall(recipients=[address], inputs=inputs, locktime=locktime, psbt=True),
+                node.walletcreatefundedpsbt(inputs=inputs, outputs={address: 1}, locktime=locktime),
+            ):
+                decoded = node.decodepsbt(result["psbt"])
+                assert_equal(decoded["inputs"][0]["sequence"], expected)
+                assert_equal(decoded["fallback_locktime"], locktime)
 
     def test_anti_fee_sniping(self):
         self.log.info('Check that we have some (old) blocks and that anti-fee-sniping is disabled')
