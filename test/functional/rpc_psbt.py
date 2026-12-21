@@ -257,11 +257,54 @@ class PSBTTest(BitcoinTestFramework):
         processed = encrypted_wallet.walletprocesspsbt(psbt=encrypted_wallet_psbt, sign=False)
         assert_equal(processed['complete'], False)
 
+        # Use a wallet key as a raw Taproot output key, so only the pubkey matches.
+        def rawtr_psbt(pubkey):
+            return self.create_psbt(inputs={
+                PSBT_IN_WITNESS_UTXO: CTxOut(nValue=2, scriptPubKey=output_key_to_p2tr_script(pubkey)).serialize(),
+            }).to_base64()
+
+        info = encrypted_wallet.getaddressinfo(encrypted_wallet.getnewaddress(address_type="bech32"))
+        pubkey = bytes.fromhex(info["pubkey"])[1:]
+        psbt = rawtr_psbt(pubkey)
+        updated = encrypted_wallet.walletprocesspsbt(psbt, sign=False)
+        assert_equal(updated["complete"], False)
+        txin = encrypted_wallet.decodepsbt(updated["psbt"])["inputs"][0]
+        assert_equal(txin.get("taproot_bip32_derivs"), [{
+            "pubkey": pubkey.hex(),
+            "master_fingerprint": info["hdmasterfingerprint"],
+            "path": info["hdkeypath"],
+            "leaf_hashes": [],
+        }])
+        assert_equal(encrypted_wallet.walletprocesspsbt(psbt, sign=False, bip32derivs=False)["psbt"], psbt)
+
         self.log.info("- Is able to sign and finalize when the wallet is unlocked.")
         with WalletUnlock(encrypted_wallet, self.default_wallet_pass):
+            assert_equal(encrypted_wallet.walletprocesspsbt(psbt, sign=False), updated)
             processed_finalized_psbt = encrypted_wallet.walletprocesspsbt(psbt=encrypted_wallet_psbt, finalize=True)
         assert_equal(processed_finalized_psbt['complete'], True)
         self.nodes[0].sendrawtransaction(processed_finalized_psbt['hex'])
+
+        # In the same descriptor, only the local signer is backed by a private key.
+        cosigner = def_wallet.getaddressinfo(def_wallet.getnewaddress(address_type="bech32"))
+        origin = cosigner["hdmasterfingerprint"] + cosigner["hdkeypath"][1:]
+        cosigner_key = f"[{origin}]{cosigner['pubkey']}"
+        privkey, local_pubkey = generate_keypair(wif=True)
+        desc = descsum_create(f"tr({H_POINT},multi_a(2,{privkey},{cosigner_key}))")
+        local = rawtr_psbt(local_pubkey[1:])
+
+        def check_unrelated_keys():
+            for key in (bytes.fromhex(H_POINT), bytes.fromhex(cosigner["pubkey"])[1:]):
+                unrelated = rawtr_psbt(key)
+                assert_equal(encrypted_wallet.walletprocesspsbt(unrelated, sign=False)["psbt"], unrelated)
+
+        with WalletUnlock(encrypted_wallet, self.default_wallet_pass):
+            result = encrypted_wallet.importdescriptors([{"desc": desc, "timestamp": "now"}])
+            assert_equal(result[0]["success"], True)
+            check_unrelated_keys()
+            expected = encrypted_wallet.walletprocesspsbt(local, sign=False)["psbt"]
+            assert_not_equal(expected, local)
+        check_unrelated_keys()
+        assert_equal(encrypted_wallet.walletprocesspsbt(local, sign=False)["psbt"], expected)
 
         # Clean up
         encrypted_wallet.unloadwallet()

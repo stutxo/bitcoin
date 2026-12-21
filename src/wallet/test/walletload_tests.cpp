@@ -39,6 +39,7 @@ public:
     std::optional<int64_t> ScriptSize() const override { return {}; }
     std::optional<int64_t> MaxSatisfactionWeight(bool) const override { return {}; }
     std::optional<int64_t> MaxSatisfactionElems() const override { return {}; }
+    std::optional<KeyOrigin> GetKeyOriginFromCache(const CPubKey&, int, const DescriptorCache&) const override { return std::nullopt; }
     void GetPubKeys(std::set<CPubKey>& pubkeys, std::set<CExtPubKey>& ext_pubs) const override {}
     bool HasScripts() const override { return true; }
     std::vector<std::string> Warnings() const override { return {}; }

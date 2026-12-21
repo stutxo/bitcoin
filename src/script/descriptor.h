@@ -280,6 +280,15 @@ struct Descriptor {
     /** Get the maximum size number of stack elements for satisfying this descriptor. */
     virtual std::optional<int64_t> MaxSatisfactionElems() const = 0;
 
+    struct KeyOrigin {
+        CKeyID root_id;
+        KeyOriginInfo origin;
+    };
+
+    /** Look up the origin of a public key at pos, including the key expression's
+     *  root ID so callers can check ownership without deriving private keys. */
+    virtual std::optional<KeyOrigin> GetKeyOriginFromCache(const CPubKey& pubkey, int pos, const DescriptorCache& cache) const = 0;
+
     /** Return all (extended) public keys for this descriptor, including any from subdescriptors.
      *
      * @param[out] pubkeys Any public keys
