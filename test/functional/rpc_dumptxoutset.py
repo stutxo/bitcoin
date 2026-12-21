@@ -48,6 +48,25 @@ class DumptxoutsetTest(BitcoinTestFramework):
         assert_equal(out_mem['base_height'], target_height)
         assert_equal(out_mem['base_hash'], target_hash)
 
+    def test_pruned_rollback(self):
+        self.restart_node(0, extra_args=["-prune=1", "-fastprune"])
+        node = self.nodes[0]
+
+        # Genesis has no undo data, but rollback never disconnects the target itself.
+        assert_equal(node.getblockchaininfo()["pruneheight"], 0)
+        assert_equal(node.dumptxoutset("genesis.dat", rollback=0)["base_hash"], node.getblockhash(0))
+
+        self.generate(node, 500)
+        last_pruned = node.pruneblockchain(300)
+        assert last_pruned > 0
+        assert_equal(node.getblockchaininfo()["pruneheight"], last_pruned + 1)
+        for height in (last_pruned, last_pruned + 1, node.getblockcount()):
+            snapshot = node.dumptxoutset(f"rollback_{height}.dat", rollback=height)
+            assert_equal(snapshot["base_hash"], node.getblockhash(height))
+            assert_equal(snapshot["coins_written"], height)
+
+        assert_raises_rpc_error(-1, "necessary block data is already pruned", node.dumptxoutset,
+                                "pruned.dat", rollback=last_pruned - 1)
 
     def run_test(self):
         """Test a trivial usage of the dumptxoutset RPC command."""
@@ -92,6 +111,9 @@ class DumptxoutsetTest(BitcoinTestFramework):
 
         self.log.info("Testing dumptxoutset with chain fork at target height")
         self.test_dumptxoutset_with_fork()
+
+        self.log.info("Test rollback to the last pruned block")
+        self.test_pruned_rollback()
 
 
 if __name__ == '__main__':
