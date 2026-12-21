@@ -936,6 +936,14 @@ static bool rest_tx(const std::any& context, HTTPRequest* req, const std::string
     }
 
     case RESTResponseFormat::JSON: {
+        // The transaction index can also return transactions from disconnected blocks.
+        if (!hashBlock.IsNull()) {
+            LOCK(cs_main);
+            const CBlockIndex* block_index{node->chainman->m_blockman.LookupBlockIndex(hashBlock)};
+            if (block_index && !node->chainman->ActiveChain().Contains(*block_index)) {
+                hashBlock.SetNull();
+            }
+        }
         UniValue objTx(UniValue::VOBJ);
         TxToUniv(*tx, /*block_hash=*/hashBlock, /*entry=*/ objTx);
         std::string strJSON = objTx.write() + "\n";

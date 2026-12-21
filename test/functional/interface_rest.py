@@ -232,11 +232,18 @@ class RESTTest(BitcoinTestFramework):
         assert_equal(self.test_rest_request(f"/headers/{UNKNOWN_PARAM}", query_params={"count": 1}), [])
         self.test_rest_request(f"/block/{UNKNOWN_PARAM}", status=404, ret_type=RetType.OBJ)
 
-        # Check result if block is not in the active chain
+        # A disconnected coinbase stays in txindex but cannot enter the mempool.
+        coinbase_txid = self.nodes[0].getblock(bb_hash)['tx'][0]
+        tx_uri = f"/tx/{coinbase_txid}"
+        assert_equal(self.test_rest_request(tx_uri)['blockhash'], bb_hash)
         self.nodes[0].invalidateblock(bb_hash)
+        stale_tx = self.test_rest_request(tx_uri)
+        assert_equal(stale_tx['txid'], coinbase_txid)
+        assert 'blockhash' not in stale_tx
         assert_equal(self.test_rest_request(f'/headers/{bb_hash}', query_params={'count': 1}), [])
         self.test_rest_request(f'/block/{bb_hash}')
         self.nodes[0].reconsiderblock(bb_hash)
+        assert_equal(self.test_rest_request(tx_uri)['blockhash'], bb_hash)
 
         # Check binary format
         response = self.test_rest_request(f"/block/{bb_hash}", req_type=ReqType.BIN, ret_type=RetType.OBJ)

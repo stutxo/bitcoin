@@ -42,6 +42,7 @@ Responds with 404 if the transaction doesn't exist.
 
 By default, this endpoint will only search the mempool.
 To query for a confirmed transaction, enable the transaction index via "txindex=1" command line / configuration option.
+The JSON response omits `blockhash` for transactions found only in disconnected blocks.
 
 #### Blocks
 - `GET /rest/block/<BLOCK-HASH>.<bin|hex|json>`
