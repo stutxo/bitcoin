@@ -1023,6 +1023,25 @@ public:
     std::optional<int64_t> MaxSatisfactionElems() const override { return {}; }
 
     // NOLINTNEXTLINE(misc-no-recursion)
+    std::optional<KeyOrigin> GetKeyOriginFromCache(const CPubKey& pubkey, int pos, const DescriptorCache& cache) const final
+    {
+        for (const auto& key : m_pubkey_args) {
+            auto root = key->GetRootPubKey();
+            if (const auto xpub = key->GetRootExtPubKey()) root = xpub->pubkey;
+            if (!root) continue; // An aggregate key has no single root.
+
+            FlatSigningProvider provider;
+            if (key->GetPubKey(pos, DUMMY_SIGNING_PROVIDER, provider, &cache) != pubkey) continue;
+            KeyOriginInfo origin;
+            if (provider.GetKeyOrigin(pubkey.GetID(), origin)) return KeyOrigin{root->GetID(), std::move(origin)};
+        }
+        for (const auto& sub : m_subdescriptor_args) {
+            if (auto origin = sub->GetKeyOriginFromCache(pubkey, pos, cache)) return origin;
+        }
+        return std::nullopt;
+    }
+
+    // NOLINTNEXTLINE(misc-no-recursion)
     void GetPubKeys(std::set<CPubKey>& pubkeys, std::set<CExtPubKey>& ext_pubs) const override
     {
         for (const auto& p : m_pubkey_args) {

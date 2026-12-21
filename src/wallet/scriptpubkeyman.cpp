@@ -1419,6 +1419,23 @@ std::optional<PSBTError> DescriptorScriptPubKeyMan::FillPSBT(PartiallySignedTran
         std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/options.sign);
         if (script_keys) {
             keys->Merge(std::move(*script_keys));
+        } else if (!options.sign && m_storage.IsLocked()) {
+            // The wallet may know the Taproot output key without knowing the script.
+            // Only copy the matching origin if we hold its root key. A cosigner can also have a known path.
+            std::vector<std::vector<unsigned char>> sols;
+            if (options.bip32_derivs && Solver(script, sols) == TxoutType::WITNESS_V1_TAPROOT) {
+                LOCK(cs_desc_man);
+                for (const auto& pubkey : XOnlyPubKey{sols[0]}.GetCPubKeys()) {
+                    const auto it = m_map_pubkeys.find(pubkey);
+                    if (it == m_map_pubkeys.end()) continue;
+                    const auto& desc = m_wallet_descriptor;
+                    auto match = desc.descriptor->GetKeyOriginFromCache(pubkey, it->second, desc.cache);
+                    if (match && HasPrivKey(match->root_id)) {
+                        keys->origins.emplace(pubkey.GetID(), std::make_pair(pubkey, std::move(match->origin)));
+                        break;
+                    }
+                }
+            }
         } else {
             // Maybe there are pubkeys listed that we can sign for
             std::vector<CPubKey> pubkeys;
