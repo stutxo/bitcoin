@@ -1353,8 +1353,8 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransactionInternal(const CTransa
     m_subpackage.m_total_vsize = ws.m_vsize;
     m_subpackage.m_total_modified_fees = ws.m_modified_fees;
 
-    // Individual modified feerate exceeded caller-defined max; abort
-    if (args.m_client_maxfeerate && CFeeRate(ws.m_modified_fees, ws.m_vsize) > args.m_client_maxfeerate.value()) {
+    // The caller's limit applies to the fee actually paid, excluding prioritisation deltas.
+    if (args.m_client_maxfeerate && CFeeRate(ws.m_base_fees, ws.m_vsize) > args.m_client_maxfeerate.value()) {
         ws.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "max feerate exceeded", "");
         return MempoolAcceptResult::Failure(ws.m_state);
     }
@@ -1442,9 +1442,9 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactionsInternal(con
             return PackageMempoolAcceptResult(package_state, std::move(results));
         }
 
-        // Individual modified feerate exceeded caller-defined max; abort
+        // The caller's limit applies to the fee actually paid, excluding prioritisation deltas.
         // N.B. this doesn't take into account CPFPs. Chunk-aware validation may be more robust.
-        if (args.m_client_maxfeerate && CFeeRate(ws.m_modified_fees, ws.m_vsize) > args.m_client_maxfeerate.value()) {
+        if (args.m_client_maxfeerate && CFeeRate(ws.m_base_fees, ws.m_vsize) > args.m_client_maxfeerate.value()) {
             // Need to set failure here both individually and at package level
             ws.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "max feerate exceeded", "");
             package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");

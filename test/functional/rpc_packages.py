@@ -92,6 +92,7 @@ class RPCPackagesTest(BitcoinTestFramework):
         self.test_conflicting()
         self.test_rbf()
         self.test_submitpackage()
+        self.test_maxfeerate_with_fee_deltas()
         self.test_maxfeerate_submitpackage()
         self.test_maxburn_submitpackage()
 
@@ -463,6 +464,30 @@ class RPCPackagesTest(BitcoinTestFramework):
         sec_wtxid = bad_child.wtxid_hex
         assert_equal(res["tx-results"][sec_wtxid]["error"], "version")
         peer.wait_for_broadcast([first_wtxid])
+
+    def test_maxfeerate_with_fee_deltas(self):
+        self.log.info("Check that submitpackage applies maxfeerate to base fees even with fee deltas")
+        node = self.nodes[0]
+        # Test individual evaluation and joint evaluation with a zero-fee parent.
+        parent = self.wallet.create_self_transfer(fee_rate=0)
+        for parents, utxo in [([], self.wallet.get_utxo()), ([parent["hex"]], parent["new_utxo"])]:
+            # Swap the modified fees of two transactions on opposite sides of the default maxfeerate.
+            low = self.wallet.create_self_transfer(utxo_to_spend=utxo)
+            high = self.wallet.create_self_transfer(utxo_to_spend=utxo, fee_rate=Decimal("0.2"))
+            delta = int((high["fee"] - low["fee"]) * COIN)
+            node.prioritisetransaction(txid=low["txid"], fee_delta=delta)
+            node.prioritisetransaction(txid=high["txid"], fee_delta=-delta)
+
+            # testmempoolaccept checks the minimum feerate individually, so it rejects the zero-fee parent.
+            if not parents:
+                assert node.testmempoolaccept([low["hex"]])[0]["allowed"]
+                assert_equal(node.testmempoolaccept([high["hex"]])[0]["reject-reason"], "max-fee-exceeded")
+
+            result = node.submitpackage(parents + [high["hex"]])
+            assert_equal(result["package_msg"], "transaction failed")
+            assert_equal(result["tx-results"][high["wtxid"]]["error"], "max feerate exceeded")
+            assert_equal(node.submitpackage(parents + [low["hex"]])["package_msg"], "success")
+            assert_equal(node.getmempoolentry(low["txid"])["fees"]["modified"], high["fee"])
 
     def test_maxfeerate_submitpackage(self):
         node = self.nodes[0]
