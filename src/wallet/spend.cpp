@@ -114,8 +114,8 @@ static std::unique_ptr<Descriptor> GetDescriptor(const CWallet* wallet, const CC
                                                  const CScript script_pubkey)
 {
     MultiSigningProvider providers;
-    for (const auto spkman: wallet->GetScriptPubKeyMans(script_pubkey)) {
-        providers.AddProvider(spkman->GetSolvingProvider(script_pubkey));
+    if (auto provider = wallet->GetSolvingProvider(script_pubkey)) {
+        providers.AddProvider(std::move(provider));
     }
     if (coin_control) {
         providers.AddProvider(std::make_unique<FlatSigningProvider>(coin_control->m_external_provider));
