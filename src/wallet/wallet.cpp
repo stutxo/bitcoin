@@ -3300,13 +3300,19 @@ std::unique_ptr<SigningProvider> CWallet::GetSolvingProvider(const CScript& scri
 {
     // Search the cache for relevant SPKMs instead of iterating m_spk_managers
     const auto& it = m_cached_spks.find(script);
-    if (it != m_cached_spks.end()) {
-        // All spkms for a given script must already be able to make a SigningProvider for the script, so just return the first one.
-        Assume(it->second.at(0)->CanProvide(script, sigdata));
-        return it->second.at(0)->GetSolvingProvider(script);
-    }
+    if (it == m_cached_spks.end()) return nullptr;
 
-    return nullptr;
+    // A descriptor such as addr() can match the script without providing solving data.
+    std::unique_ptr<MultiSigningProvider> providers;
+    for (auto* spkm : it->second) {
+        Assume(spkm->CanProvide(script, sigdata));
+        auto provider = spkm->GetSolvingProvider(script);
+        if (it->second.size() == 1) return provider;
+        if (!provider) continue;
+        if (!providers) providers = std::make_unique<MultiSigningProvider>();
+        providers->AddProvider(std::move(provider));
+    }
+    return providers;
 }
 
 std::vector<WalletDescriptor> CWallet::GetWalletDescriptors(const CScript& script) const

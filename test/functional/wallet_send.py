@@ -249,11 +249,17 @@ class WalletSendTest(BitcoinTestFramework):
             "internal": True
         }])
 
+        for _ in range(3):
+            a2_receive = w2.getnewaddress()
+
         # w3 is a watch-only wallet, based on w2
         self.nodes[1].createwallet(wallet_name="w3", disable_private_keys=True)
         w3 = self.nodes[1].get_wallet_rpc("w3")
-        # Match the privkeys in w2 for descriptors
+        # Importing addr() first must not hide the solving data needed to fund the PSBT.
         res = w3.importdescriptors([{
+            "desc": descsum_create(f"addr({a2_receive})"),
+            "timestamp": "now",
+        },{
             "desc": descsum_create("wpkh(" + xpub + "/0/0/*)"),
             "timestamp": "now",
             "range": [0, 100],
@@ -265,10 +271,8 @@ class WalletSendTest(BitcoinTestFramework):
             "active": True,
             "internal": True,
         }])
-        assert_equal(res, [{"success": True}, {"success": True}])
+        assert_equal(res, [{"success": True}] * 3)
 
-        for _ in range(3):
-            a2_receive = w2.getnewaddress()
         w0.sendtoaddress(a2_receive, 10) # fund w3
         self.generate(self.nodes[0], 1)
 
